@@ -33,8 +33,83 @@
 #include <algorithm>
 #include <limits>
 #include <ctime>
+#include <chrono>
+#include <functional>
 #include <future>
+#include <mutex>
+#include <optional>
 #include <type_traits>
+#include <unordered_map>
+
+// Tiny TTL cache for rendered HTML. Explorer traffic is scraper-heavy; recomputing
+// index/tx/block pages on every hit burns CPU against the shared LMDB.
+class TtlHtmlCache
+{
+    struct Entry
+    {
+        std::chrono::steady_clock::time_point expires;
+        std::string body;
+    };
+
+    mutable std::mutex mtx;
+    std::unordered_map<std::string, Entry> entries;
+    size_t max_entries;
+
+public:
+    explicit TtlHtmlCache(size_t max_entries_ = 512)
+        : max_entries(max_entries_)
+    {
+    }
+
+    std::optional<std::string>
+    get(const std::string &key, int /*ttl_hint*/ = 0) const
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = entries.find(key);
+        if (it == entries.end())
+            return std::nullopt;
+        if (std::chrono::steady_clock::now() >= it->second.expires)
+            return std::nullopt;
+        return it->second.body;
+    }
+
+    void
+    put(const std::string &key, std::string body, int ttl_seconds)
+    {
+        if (ttl_seconds <= 0)
+            return;
+
+        std::lock_guard<std::mutex> lock(mtx);
+        if (entries.size() >= max_entries)
+        {
+            // Drop roughly half of the oldest-looking entries by expiry.
+            auto now = std::chrono::steady_clock::now();
+            for (auto it = entries.begin(); it != entries.end(); )
+            {
+                if (it->second.expires <= now)
+                    it = entries.erase(it);
+                else
+                    ++it;
+            }
+            if (entries.size() >= max_entries)
+                entries.clear();
+        }
+
+        entries[key] = Entry{
+            std::chrono::steady_clock::now() + std::chrono::seconds(ttl_seconds),
+            std::move(body)};
+    }
+
+    std::string
+    get_or_compute(const std::string &key, int ttl_seconds, const std::function<std::string()> &compute)
+    {
+        if (auto hit = get(key))
+            return *hit;
+        std::string body = compute();
+        put(key, body, ttl_seconds);
+        return body;
+    }
+};
 
 #define TMPL_DIR                    "./templates"
 #define TMPL_PARTIALS_DIR           TMPL_DIR "/partials"
@@ -193,7 +268,7 @@ struct tx_details
     vector<pair<txout_to_key, uint64_t>> output_pub_keys;
 
     mstch::map
-    get_mstch_map() const
+    get_mstch_map(bool include_extra = true) const
     {
         string mixin_str {"N/A"};
         string fee_str {"N/A"};
@@ -243,7 +318,7 @@ struct tx_details
                 {"has_payment_id8"   , payment_id8 != null_hash8},
                 {"payment_id"        , epee::string_tools::pod_to_hex(payment_id)},
                 {"confirmations"     , no_confirmations},
-                {"extra"             , get_extra_str()},
+                {"extra"             , include_extra ? get_extra_str() : string{}},
                 {"payment_id8"       , epee::string_tools::pod_to_hex(payment_id8)},
                 {"unlock_time"       , unlock_time},
                 {"tx_size"           , fmt::format("{:0.4f}", tx_size)},
@@ -302,6 +377,8 @@ struct ServiceNodeContext
   std::string html_context;
   std::string html_full_context;
   int num_entries_on_front_page;
+  std::chrono::steady_clock::time_point homepage_cached_at {};
+  std::chrono::steady_clock::time_point full_cached_at {};
 };
 
 class page
@@ -313,6 +390,11 @@ MicroCore* mcore;
 Blockchain* core_storage;
 ServiceNodeContext snode_context;
 rpccalls rpc;
+TtlHtmlCache html_cache {768};
+std::string quorum_homepage_cache;
+std::chrono::steady_clock::time_point quorum_homepage_cached_at {};
+std::string checkpoint_homepage_cache;
+std::chrono::steady_clock::time_point checkpoint_homepage_cached_at {};
 
 atomic<time_t> server_timestamp;
 
@@ -548,6 +630,21 @@ std::string
 render_service_nodes_html(bool add_header_and_footer)
 {
   bool on_homepage = !add_header_and_footer;
+  constexpr auto cache_ttl = std::chrono::seconds(30);
+  auto now = std::chrono::steady_clock::now();
+
+  if (on_homepage
+      && !snode_context.html_context.empty()
+      && now - snode_context.homepage_cached_at < cache_ttl)
+  {
+    return snode_context.html_context;
+  }
+  if (!on_homepage
+      && !snode_context.html_full_context.empty()
+      && now - snode_context.full_cached_at < cache_ttl)
+  {
+    return snode_context.html_full_context;
+  }
 
   COMMAND_RPC_GET_SERVICE_NODES::response response;
   if (!rpc.get_service_node(response, {}))
@@ -590,12 +687,14 @@ render_service_nodes_html(bool add_header_and_footer)
   if (on_homepage)
   {
     snode_context.html_context = mstch::render(template_file["service_nodes"], page_context);
+    snode_context.homepage_cached_at = std::chrono::steady_clock::now();
     return snode_context.html_context;
   }
   else
   {
     add_css_style(page_context);
     snode_context.html_full_context = mstch::render(template_file["service_nodes_full"], page_context);
+    snode_context.full_cached_at = std::chrono::steady_clock::now();
     return snode_context.html_full_context;
   }
 }
@@ -764,6 +863,16 @@ std::string render_single_quorum_html(service_nodes::quorum_type qtype, uint64_t
 std::string render_quorum_states_html(bool add_header_and_footer)
 {
   bool on_homepage = !add_header_and_footer;
+  constexpr auto cache_ttl = std::chrono::seconds(30);
+  auto now = std::chrono::steady_clock::now();
+
+  if (on_homepage
+      && !quorum_homepage_cache.empty()
+      && now - quorum_homepage_cached_at < cache_ttl)
+  {
+    return quorum_homepage_cache;
+  }
+
   size_t num_quorums_to_render = on_homepage ? no_quorum_entries_on_frontpage : 30;
 
   uint64_t block_height = core_storage->get_current_blockchain_height() - 1;
@@ -773,7 +882,11 @@ std::string render_quorum_states_html(bool add_header_and_footer)
   auto page_context = get_quorum_state_context(start_height, end_height, num_quorums_to_render);
 
   if (on_homepage)
-    return mstch::render(template_file["quorum_states"], page_context);
+  {
+    quorum_homepage_cache = mstch::render(template_file["quorum_states"], page_context);
+    quorum_homepage_cached_at = std::chrono::steady_clock::now();
+    return quorum_homepage_cache;
+  }
 
   add_css_style(page_context);
   return mstch::render(template_file["quorum_states_full"], page_context);
@@ -782,6 +895,16 @@ std::string render_quorum_states_html(bool add_header_and_footer)
 std::string render_checkpoints_html(bool add_header_and_footer)
 {
   bool on_homepage = !add_header_and_footer;
+  constexpr auto cache_ttl = std::chrono::seconds(30);
+  auto now = std::chrono::steady_clock::now();
+
+  if (on_homepage
+      && !checkpoint_homepage_cache.empty()
+      && now - checkpoint_homepage_cached_at < cache_ttl)
+  {
+    return checkpoint_homepage_cache;
+  }
+
   uint32_t num_checkpoints = on_homepage ? no_checkpoint_entries_on_frontpage : 50;
 
   COMMAND_RPC_GET_CHECKPOINTS::response response = {};
@@ -822,7 +945,11 @@ std::string render_checkpoints_html(bool add_header_and_footer)
   page_context.emplace("checkpoint_array", std::move(checkpoints));
 
   if (on_homepage)
-    return mstch::render(template_file["checkpoints"], page_context);
+  {
+    checkpoint_homepage_cache = mstch::render(template_file["checkpoints"], page_context);
+    checkpoint_homepage_cached_at = std::chrono::steady_clock::now();
+    return checkpoint_homepage_cache;
+  }
 
   add_css_style(page_context);
   return mstch::render(template_file["checkpoints_full"], page_context);
@@ -965,18 +1092,6 @@ void add_tx_metadata(mstch::map &context, const cryptonote::transaction &tx, boo
 string
 index2(uint64_t page_no = 0, bool refresh_page = false)
 {
-    // get mempool for the front page also using async future
-    std::future<string> mempool_ftr = std::async(std::launch::async, [&]
-    {
-        // get memory pool rendered template
-        return mempool(false, no_of_mempool_tx_of_frontpage);
-    });
-
-    std::vector<std::pair<std::string, std::future<std::string>>> summary_futures;
-    summary_futures.emplace_back("service_node_summary", std::async(std::launch::async, [&] { return render_service_nodes_html(false); }));
-    summary_futures.emplace_back("quorum_state_summary", std::async(std::launch::async, [&] { return render_quorum_states_html(false); }));
-    summary_futures.emplace_back("checkpoint_summary", std::async(std::launch::async, [&] { return render_checkpoints_html(false); }));
-
     //get current server timestamp
     server_timestamp = std::time(nullptr);
 
@@ -984,6 +1099,12 @@ index2(uint64_t page_no = 0, bool refresh_page = false)
 
     // get the current blockchain height. Just to check
     uint64_t height = core_storage->get_current_blockchain_height();
+
+    // Cache the whole homepage HTML for the current tip. Under scraper load this
+    // avoids rebuilding 16 blocks of txs and spawning RPC workers per request.
+    const string cache_key = fmt::format("index:{}:{}:{}", height, page_no, refresh_page ? 1 : 0);
+    if (auto hit = html_cache.get(cache_key))
+        return *hit;
 
     // number of last blocks to show
     uint64_t no_of_last_blocks = std::min(no_blocks_on_index + 1, height);
@@ -1086,9 +1207,10 @@ index2(uint64_t page_no = 0, bool refresh_page = false)
         {
             const cryptonote::transaction& tx = *it;
 
-            const tx_details& txd = get_tx_details(tx, false, i, height);
+            // Index listing does not need signatures/extra hex; skip the heavy copies.
+            const tx_details& txd = get_tx_details(tx, false, i, height, false);
 
-            mstch::map txd_map = txd.get_mstch_map();
+            mstch::map txd_map = txd.get_mstch_map(/*include_extra=*/false);
 
             // add age to the txd mstch map
             txd_map.insert({"height"    , i});
@@ -1173,20 +1295,9 @@ index2(uint64_t page_no = 0, bool refresh_page = false)
     // median size of 100 blocks
     context["blk_size_median"] = string {current_network_info.block_size_median_str};
 
-    string mempool_html {"Cant get mempool_pool"};
-
-    // get mempool data for the front page, if ready. If not, then just skip.
-    std::future_status mempool_ftr_status = mempool_ftr.wait_for(std::chrono::milliseconds(mempool_info_timeout));
-
-    if (mempool_ftr_status == std::future_status::ready)
-    {
-        mempool_html = mempool_ftr.get();
-    }
-    else
-    {
-        cerr << "mempool future not ready yet, skipping." << endl;
-        mempool_html = mstch::render(template_file["mempool_error"], context);
-    }
+    // MempoolStatus already refreshes in background; keep this sync and cheap.
+    string mempool_html = mempool(false, no_of_mempool_tx_of_frontpage);
+    (void) mempool_info_timeout;
 
     if (CurrentBlockchainStatus::is_thread_running())
     {
@@ -1206,16 +1317,12 @@ index2(uint64_t page_no = 0, bool refresh_page = false)
                 {"fee_human"         , emission_fee_human}
         };
     }
-    else
-    {
-        cerr  << "emission thread not running, skipping." << endl;
-    }
 
-    // Service nodes, quorums, checkpoint summaries:
-    auto timeout = std::chrono::system_clock::now() + std::chrono::seconds(1);
-    for (auto &sf : summary_futures)
-      if (sf.second.wait_until(timeout) == std::future_status::ready)
-        context.emplace(std::move(sf.first), sf.second.get());
+    // Summaries are TTL-cached inside their render helpers; keep them sync so
+    // each request does not spawn 3-4 extra threads against a busy host.
+    context.emplace("service_node_summary", render_service_nodes_html(false));
+    context.emplace("quorum_state_summary", render_quorum_states_html(false));
+    context.emplace("checkpoint_summary", render_checkpoints_html(false));
 
     // append html files to the index context map
     context["mempool_info"] = mempool_html;
@@ -1223,7 +1330,9 @@ index2(uint64_t page_no = 0, bool refresh_page = false)
     add_css_style(context);
 
     // render the page
-    return mstch::render(template_file["index2"], context, partials);
+    string rendered = mstch::render(template_file["index2"], context, partials);
+    html_cache.put(cache_key, rendered, 12);
+    return rendered;
 }
 
 /**
@@ -1421,6 +1530,11 @@ show_block(uint64_t _blk_height)
     //cout << "_blk_height: " << _blk_height << endl;
 
     uint64_t current_blockchain_height = core_storage->get_current_blockchain_height();
+    const string cache_key = fmt::format("block:{}", _blk_height);
+    // Tip blocks change quickly; historical pages can stay cached longer.
+    const int cache_ttl = (_blk_height + 2 >= current_blockchain_height) ? 8 : 90;
+    if (auto hit = html_cache.get(cache_key))
+        return *hit;
 
     if (_blk_height > current_blockchain_height)
     {
@@ -1503,7 +1617,9 @@ show_block(uint64_t _blk_height)
 
     // initalise page tempate map with basic info about blockchain
 
-    string blk_pow_hash_str = pod_to_hex(get_block_longhash(core_storage, blk, blk_hash, _blk_height, 0));
+    // Skip RandomARQ get_block_longhash here. Recomputing PoW for every /block/
+    // scrape burned most of the CPU on this host; difficulty still comes from LMDB.
+    string blk_pow_hash_str {"n/a"};
     uint64_t blk_difficulty = core_storage->get_db().get_block_difficulty(_blk_height);
 
     mstch::map context {
@@ -1590,7 +1706,9 @@ show_block(uint64_t _blk_height)
     add_css_style(context);
 
     // render the page
-    return mstch::render(template_file["block"], context);
+    string rendered = mstch::render(template_file["block"], context);
+    html_cache.put(cache_key, rendered, cache_ttl);
+    return rendered;
 }
 
 
@@ -1675,6 +1793,11 @@ show_service_node(const std::string &service_node_pubkey)
 string
 show_tx(string tx_hash_str, uint16_t with_ring_signatures = 0)
 {
+    const string cache_key = fmt::format("tx:{}:{}", tx_hash_str, with_ring_signatures);
+    // Confirmed tx pages are immutable for practical purposes; keep them cached
+    // so scraper storms do not repeatedly deserialize LMDB blobs.
+    if (auto hit = html_cache.get(cache_key))
+        return *hit;
 
     // parse tx hash string to hash object
     crypto::hash tx_hash;
@@ -1694,6 +1817,7 @@ show_tx(string tx_hash_str, uint16_t with_ring_signatures = 0)
     transaction tx;
 
     bool show_more_details_link {true};
+    bool from_mempool {false};
 
     if (!mcore->get_tx(tx_hash, tx))
     {
@@ -1708,6 +1832,7 @@ show_tx(string tx_hash_str, uint16_t with_ring_signatures = 0)
         {
             // there should be only one tx found
             tx = found_txs.at(0).tx;
+            from_mempool = true;
 
             // since its tx in mempool, it has no blk yet
             // so use its recive_time as timestamp to show
@@ -1751,7 +1876,9 @@ show_tx(string tx_hash_str, uint16_t with_ring_signatures = 0)
     add_css_style(context);
 
     // render the page
-    return mstch::render(template_file["tx"], context, partials);
+    string rendered = mstch::render(template_file["tx"], context, partials);
+    html_cache.put(cache_key, rendered, from_mempool ? 5 : 120);
+    return rendered;
 }
 
 string
@@ -6774,7 +6901,8 @@ tx_details
 get_tx_details(const transaction &tx,
                bool coinbase = false,
                uint64_t blk_height = 0,
-               uint64_t bc_height = 0)
+               uint64_t bc_height = 0,
+               bool include_signatures = true)
 {
     tx_details txd;
 
@@ -6816,10 +6944,12 @@ get_tx_details(const transaction &tx,
     // get tx size in bytes
     txd.size = get_object_blobsize(tx);
 
-    txd.extra = tx.extra;
-
-    // get tx signatures for each input
-    txd.signatures = tx.signatures;
+    if (include_signatures)
+    {
+        txd.extra = tx.extra;
+        // get tx signatures for each input (only needed for detailed tx pages)
+        txd.signatures = tx.signatures;
+    }
 
     // get tx version
     txd.version = static_cast<std::underlying_type<cryptonote::txversion>::type>(tx.version);

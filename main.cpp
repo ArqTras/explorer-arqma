@@ -328,7 +328,10 @@ main(int ac, const char* av[])
 
     CROW_ROUTE(app, "/tx/<string>/<uint>")
     ([&](string tx_hash, uint16_t with_ring_signatures) {
-        return myxmr::htmlresponse(arqblocks.show_tx(remove_bad_chars(tx_hash), with_ring_signatures));
+        // /tx/<hash>/1 enables expensive mixin expansion and is heavily scraped.
+        // Honor it only when mixin details were explicitly enabled at startup.
+        const uint16_t detail = enable_mixin_details ? with_ring_signatures : 0;
+        return myxmr::htmlresponse(arqblocks.show_tx(remove_bad_chars(tx_hash), detail));
     });
 
     CROW_ROUTE(app, "/service_node/<string>")
@@ -723,6 +726,9 @@ main(int ac, const char* av[])
 
     CROW_ROUTE(app, "/site.manifest")([&]() { return myxmr::htmlresponse(arqblocks.get_manifest()); });
     CROW_ROUTE(app, "/css/style.css")([&]() { return myxmr::htmlresponse(arqblocks.get_css()); });
+
+    // Request/response INFO logs dominate I/O under scraper load.
+    app.loglevel(crow::LogLevel::Warning);
 
     // run the crow http server
 
