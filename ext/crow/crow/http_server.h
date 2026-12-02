@@ -6,6 +6,7 @@
 #ifdef CROW_ENABLE_SSL
 #include <boost/asio/ssl.hpp>
 #endif
+#include <algorithm>
 #include <cstdint>
 #include <atomic>
 #include <future>
@@ -197,10 +198,22 @@ namespace crow
                 {
                     if (!ec)
                     {
-                        boost::asio::post(is, [p]
+                        const int cap = std::max(4, static_cast<int>(concurrency_) * 2);
+                        if (accepted_connections_.load(std::memory_order_relaxed) >= cap)
                         {
-                            p->start();
-                        });
+                            boost::system::error_code ignore;
+                            p->socket().shutdown(tcp::socket::shutdown_both, ignore);
+                            p->socket().close(ignore);
+                            delete p;
+                        }
+                        else
+                        {
+                            p->track_inflight(&accepted_connections_);
+                            boost::asio::post(is, [p]
+                            {
+                                p->start();
+                            });
+                        }
                     }
                     else
                     {
@@ -220,6 +233,7 @@ namespace crow
         boost::asio::deadline_timer tick_timer_;
 
         Handler* handler_;
+        std::atomic<int> accepted_connections_{0};
         uint16_t concurrency_{1};
         std::string server_name_ = "Crow/0.1";
         uint16_t port_;

@@ -209,10 +209,19 @@ namespace crow
         {
             res.complete_request_handler_ = nullptr;
             cancel_deadline_timer();
+            if (inflight_)
+                inflight_->fetch_sub(1, std::memory_order_relaxed);
 #ifdef CROW_ENABLE_DEBUG
             connectionCount --;
             CROW_LOG_DEBUG << "Connection closed, total " << connectionCount << ", " << this;
 #endif
+        }
+
+        void track_inflight(std::atomic<int>* counter)
+        {
+            inflight_ = counter;
+            if (inflight_)
+                inflight_->fetch_add(1, std::memory_order_relaxed);
         }
 
         decltype(std::declval<Adaptor>().raw_socket())& socket()
@@ -231,6 +240,7 @@ namespace crow
                 }
                 else
                 {
+                    adaptor_.close();
                     check_destroy();
                 }
             });
@@ -527,6 +537,8 @@ namespace crow
                     }
                     else
                     {
+                        cancel_deadline_timer();
+                        adaptor_.close();
                         CROW_LOG_DEBUG << this << " from write(2)";
                         check_destroy();
                     }
@@ -588,6 +600,7 @@ namespace crow
 
         bool is_reading{};
         bool is_writing{};
+        std::atomic<int>* inflight_{nullptr};
         bool need_to_call_after_handlers_{};
         bool need_to_start_read_after_complete_{};
         bool add_keep_alive_{};
