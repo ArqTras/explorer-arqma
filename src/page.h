@@ -6452,7 +6452,9 @@ construct_tx_context(transaction tx, uint16_t with_ring_signatures = 0)
     string pid8_str  = epee::string_tools::pod_to_hex(txd.payment_id8);
 
 
-    string tx_json = obj_to_json_str(tx);
+    // Full JSON serialization is only needed for the detailed view; skip it on the
+    // hot path so scrapers do not force a complete tx dump for every /tx/<hash>.
+    string tx_json = detailed_view ? obj_to_json_str(tx) : string{};
 
     // use this regex to remove all non friendly characters in payment_id_as_ascii string
     static std::regex e {"[^a-zA-Z0-9 ./\\\\!]"};
@@ -6500,7 +6502,7 @@ construct_tx_context(transaction tx, uint16_t with_ring_signatures = 0)
             {"construction_time"     , string {}},
     };
 
-    add_tx_metadata(context, tx, true);
+    add_tx_metadata(context, tx, detailed_view);
 
     // append tx_json as in raw format to html
     context["tx_json_raw"] = mstch::lambda{[=](const std::string& text) -> mstch::node {
@@ -6547,11 +6549,37 @@ construct_tx_context(transaction tx, uint16_t with_ring_signatures = 0)
 
     vector<vector<uint64_t>> mixin_timestamp_groups;
 
-    // make timescale maps for mixins in input
+    // Default /tx/<hash> used to resolve every ring member via random LMDB reads.
+    // Under scraper load that alone saturates the workers and yields nginx 504s.
+    // Keep ring expansion for the explicit detailed view only.
     for (const txin_to_key &in_key: txd.input_key_imgs)
     {
         if (show_part_of_inputs && (input_idx > max_no_of_inputs_to_show))
             break;
+
+        inputs_arq_sum += in_key.amount;
+
+        if (in_key.amount == 0)
+        {
+            // if any input has amount equal to zero,
+            // it is really an unkown amount
+            have_any_unknown_amount = true;
+        }
+
+        if (!detailed_view)
+        {
+            inputs.push_back(mstch::map {
+                    {"in_key_img"   , epee::string_tools::pod_to_hex(in_key.k_image)},
+                    {"amount"       , xmreg::arq_amount_to_str(in_key.amount)},
+                    {"input_idx"    , fmt::format("{:02d}", input_idx)},
+                    {"mixin_count"  , static_cast<uint64_t>(in_key.key_offsets.size())},
+                    {"mixins"       , mstch::array{}},
+                    {"ring_sigs"    , mstch::array{}},
+                    {"already_spent", false}
+            });
+            input_idx++;
+            continue;
+        }
 
         // get absolute offsets of mixins
         std::vector<uint64_t> absolute_offsets
@@ -6599,26 +6627,14 @@ construct_tx_context(transaction tx, uint16_t with_ring_signatures = 0)
                 {"in_key_img"   , epee::string_tools::pod_to_hex(in_key.k_image)},
                 {"amount"       , xmreg::arq_amount_to_str(in_key.amount)},
                 {"input_idx"    , fmt::format("{:02d}", input_idx)},
+                {"mixin_count"  , static_cast<uint64_t>(in_key.key_offsets.size())},
                 {"mixins"       , mstch::array{}},
                 {"ring_sigs"    , mstch::array{}},
                 {"already_spent", false} // placeholder for later
         });
 
-        if (detailed_view)
-        {
-            boost::get<mstch::map>(inputs.back())["ring_sigs"]
-                    = txd.get_ring_sig_for_input(input_idx);
-        }
-
-
-        inputs_arq_sum += in_key.amount;
-
-        if (in_key.amount == 0)
-        {
-            // if any input has amount equal to zero,
-            // it is really an unkown amount
-            have_any_unknown_amount = true;
-        }
+        boost::get<mstch::map>(inputs.back())["ring_sigs"]
+                = txd.get_ring_sig_for_input(input_idx);
 
         vector<uint64_t> mixin_timestamps;
 
@@ -6660,67 +6676,53 @@ construct_tx_context(transaction tx, uint16_t with_ring_signatures = 0)
                 return context;
             }
 
+            // get block of given height, as we want to get its timestamp
+            cryptonote::block blk;
 
-            if (detailed_view)
+            if (!mcore->get_block_by_height(output_data.height, blk))
             {
-                // get block of given height, as we want to get its timestamp
-                cryptonote::block blk;
+                cerr << "- cant get block of height: " << output_data.height << endl;
 
-                if (!mcore->get_block_by_height(output_data.height, blk))
-                {
-                    cerr << "- cant get block of height: " << output_data.height << endl;
-
-                    context["has_error"] = true;
-                    context["error_msg"] = fmt::format("- cant get block of height: {}",
-                                                       output_data.height);
-                }
-
-                // get age of mixin relative to server time
-                pair<string, string> mixin_age = get_age(server_timestamp,
-                                                         blk.timestamp,
-                                                         FULL_AGE_FORMAT);
-                // get mixin transaction
-                transaction mixin_tx;
-
-                if (!mcore->get_tx(tx_out_idx.first, mixin_tx))
-                {
-                    cerr << "Cant get tx: " << tx_out_idx.first << endl;
-
-                    context["has_error"] = true;
-                    context["error_msg"] = fmt::format("Cant get tx: {:s}", tx_out_idx.first);
-                }
-
-                // mixin tx details
-                tx_details mixin_txd = get_tx_details(mixin_tx, true);
-
-                mixins.push_back(mstch::map {
-                        {"mix_blk",        fmt::format("{:08d}", output_data.height)},
-                        {"mix_pub_key",    epee::string_tools::pod_to_hex(output_data.pubkey)},
-                        {"mix_tx_hash",    epee::string_tools::pod_to_hex(tx_out_idx.first)},
-                        {"mix_out_indx",   tx_out_idx.second},
-                        {"mix_timestamp",  xmreg::timestamp_to_str_gm(blk.timestamp)},
-                        {"mix_age",        mixin_age.first},
-                        {"mix_mixin_no",   mixin_txd.mixin_no},
-                        {"mix_inputs_no",  static_cast<uint64_t>(mixin_txd.input_key_imgs.size())},
-                        {"mix_outputs_no", static_cast<uint64_t>(mixin_txd.output_pub_keys.size())},
-                        {"mix_age_format", mixin_age.second},
-                        {"mix_idx",        fmt::format("{:02d}", count)},
-                        {"mix_is_it_real", false}, // a placeholder for future
-                });
-
-                // get mixin timestamp from its orginal block
-                mixin_timestamps.push_back(blk.timestamp);
+                context["has_error"] = true;
+                context["error_msg"] = fmt::format("- cant get block of height: {}",
+                                                   output_data.height);
             }
-            else //  if (detailed_view)
-            {
-                mixins.push_back(mstch::map {
-                        {"mix_blk",        fmt::format("{:08d}", output_data.height)},
-                        {"mix_pub_key",    epee::string_tools::pod_to_hex(output_data.pubkey)},
-                        {"mix_idx",        fmt::format("{:02d}", count)},
-                        {"mix_is_it_real", false}, // a placeholder for future
-                });
 
-            } // else  if (enable_mixins_details)
+            // get age of mixin relative to server time
+            pair<string, string> mixin_age = get_age(server_timestamp,
+                                                     blk.timestamp,
+                                                     FULL_AGE_FORMAT);
+            // get mixin transaction
+            transaction mixin_tx;
+
+            if (!mcore->get_tx(tx_out_idx.first, mixin_tx))
+            {
+                cerr << "Cant get tx: " << tx_out_idx.first << endl;
+
+                context["has_error"] = true;
+                context["error_msg"] = fmt::format("Cant get tx: {:s}", tx_out_idx.first);
+            }
+
+            // mixin tx details
+            tx_details mixin_txd = get_tx_details(mixin_tx, true);
+
+            mixins.push_back(mstch::map {
+                    {"mix_blk",        fmt::format("{:08d}", output_data.height)},
+                    {"mix_pub_key",    epee::string_tools::pod_to_hex(output_data.pubkey)},
+                    {"mix_tx_hash",    epee::string_tools::pod_to_hex(tx_out_idx.first)},
+                    {"mix_out_indx",   tx_out_idx.second},
+                    {"mix_timestamp",  xmreg::timestamp_to_str_gm(blk.timestamp)},
+                    {"mix_age",        mixin_age.first},
+                    {"mix_mixin_no",   mixin_txd.mixin_no},
+                    {"mix_inputs_no",  static_cast<uint64_t>(mixin_txd.input_key_imgs.size())},
+                    {"mix_outputs_no", static_cast<uint64_t>(mixin_txd.output_pub_keys.size())},
+                    {"mix_age_format", mixin_age.second},
+                    {"mix_idx",        fmt::format("{:02d}", count)},
+                    {"mix_is_it_real", false}, // a placeholder for future
+            });
+
+            // get mixin timestamp from its orginal block
+            mixin_timestamps.push_back(blk.timestamp);
 
             ++count;
 
@@ -6805,10 +6807,11 @@ construct_tx_context(transaction tx, uint16_t with_ring_signatures = 0)
 
     for (pair<txout_to_key, uint64_t> &outp: txd.output_pub_keys)
     {
-
-        // total number of ouputs in the blockchain for this amount
-        uint64_t num_outputs_amount = core_storage->get_db()
-                .get_num_outputs(outp.second);
+        // get_num_outputs() is another random LMDB read per output; keep it for
+        // detailed pages only.
+        uint64_t num_outputs_amount = 0;
+        if (detailed_view)
+            num_outputs_amount = core_storage->get_db().get_num_outputs(outp.second);
 
         string out_amount_index_str {"N/A"};
 

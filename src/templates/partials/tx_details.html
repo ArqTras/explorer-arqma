@@ -305,29 +305,11 @@
                  </table>
                 {{/enable_mixins_details}}
                 {{^enable_mixins_details}}
-                <table style="width:100%; margin-bottom:20px">
-                    <tr class="TableHeader">
-                        <td>Ring Members</td>
-                        {{#have_raw_tx}}
-                            <td>Is it real?</td>
-                        {{/have_raw_tx}}
-                        <td>Blk</td>
-                    </tr>
-                    {{#mixins}}
-                    <tr>
-                        <td> - {{mix_idx}}: {{mix_pub_key}}</td>
-                        {{#have_raw_tx}}
-                            {{#mix_is_it_real}}
-                                <td><span style="color: #008009;font-weight: bold">{{mix_is_it_real}}</span></td>
-                            {{/mix_is_it_real}}
-                            {{^mix_is_it_real}}
-                                <td>{{mix_is_it_real}}</td>
-                            {{/mix_is_it_real}}
-                        {{/have_raw_tx}}
-                        <td>{{mix_blk}}</td>
-                    </tr>
-                    {{/mixins}}
-                </table>
+                <p style="margin: 6px 0 16px 0;">
+                    Ring size: {{mixin_count}}.
+                    Ring member expansion is deferred —
+                    open <a href="/tx/{{tx_hash}}/1">More Details</a> to resolve mixins.
+                </p>
                 {{/enable_mixins_details}}
            </td>
          </tr>
